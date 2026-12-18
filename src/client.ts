@@ -15,8 +15,10 @@ import {
   imageForPayload,
   IncompleteCustomRecipeError,
   isCustomerImageUrl,
+  isNewRecipeSectionNeeded,
   parseCustomRecipe,
   RecipeValidationError,
+  splitCustomRecipePayload,
   validateImage,
   validateRecipeImage,
   type CustomRecipe,
@@ -258,13 +260,35 @@ export type CookidooOptions = {
   /** Default: the global fetch. */
   fetch?: typeof fetch;
   userAgent?: string;
+  /** Default: setTimeout. Waits between tries while a new recipe gets ready (tests pass their own). */
+  sleep?: (ms: number) => Promise<void>;
 };
+
+/**
+ * A recipe just created with POST isn't ready for a PATCH for about 2.3 s: until then
+ * Cookidoo answers HTTP 400 "clientError" (seen since 2026-12-16). The first PATCH
+ * waits NEW_RECIPE_WAIT_MS, then is tried again every NEW_RECIPE_RETRY_MS while the
+ * recipe isn't ready, NEW_RECIPE_TRIES times in all (about 10 s).
+ */
+const NEW_RECIPE_WAIT_MS = 2000;
+const NEW_RECIPE_RETRY_MS = 1000;
+const NEW_RECIPE_TRIES = 9;
+
+function isNotReadyYet(e: unknown): boolean {
+  if (!(e instanceof CookidooHttpError) || e.status !== 400) return false;
+  try {
+    return (JSON.parse(e.body) as { code?: unknown }).code === 'clientError';
+  } catch {
+    return false;
+  }
+}
 
 export class Cookidoo {
   readonly localization: Localization;
   private readonly session: Session;
   private readonly fetch: typeof fetch;
   private readonly userAgent: string;
+  private readonly sleep: (ms: number) => Promise<void>;
   private queue: Promise<unknown> = Promise.resolve();
   private paths: Promise<Record<RelKey, string>> | null = null;
   /** True if some endpoint couldn't be discovered and the known fallback path was used. */
@@ -274,6 +298,7 @@ export class Cookidoo {
     this.localization = options.localization;
     this.fetch = (input, init) => (options.fetch ?? globalThis.fetch)(input, init);
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
+    this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     let crypto = options.crypto;
     this.session = new Session({
       localization: options.localization,
@@ -490,9 +515,11 @@ export class Cookidoo {
   }
 
   /**
-   * Creates a recipe in "My recipes" (3 requests: create an empty recipe, fill
-   * it in, reload it). Validates everything locally first. If filling in fails
-   * after the empty recipe exists, throws IncompleteCustomRecipeError with its id.
+   * Creates a recipe in "My recipes": creates an empty recipe, waits for it to be
+   * ready (about 2 s), fills it in with one PATCH per section it needs (usually 5:
+   * tools, yield, times, ingredients, steps) and reloads it. Validates everything
+   * locally first. If filling in fails after the empty recipe exists, throws
+   * IncompleteCustomRecipeError with its id.
    */
   async createCustomRecipe(recipe: NewCustomRecipe): Promise<CustomRecipe> {
     validateImage(recipe.image);
@@ -518,7 +545,7 @@ export class Cookidoo {
     const id = created?.recipeId;
     if (typeof id !== 'string' || !id) throw new Error('No recipe id returned when creating the recipe');
     try {
-      await this.sendJson('PATCH', fill(p.customRecipe, { ...this.lang(), id }), payload);
+      await this.patchSections(id, splitCustomRecipePayload(payload, isNewRecipeSectionNeeded), { newRecipe: true });
       return await this.getCustomRecipe(id);
     } catch (e) {
       throw new IncompleteCustomRecipeError(id, e);
@@ -535,8 +562,8 @@ export class Cookidoo {
   }
 
   /**
-   * Updates the given fields; the rest keep their current value (3 requests:
-   * load, save, reload). Leaving `image` out keeps the current photo.
+   * Updates the given fields; the rest keep their current value (load, one PATCH
+   * per section that changed, reload). Leaving `image` out keeps the current photo.
    */
   async updateCustomRecipe(id: string, changes: CustomRecipeUpdate): Promise<CustomRecipe> {
     validateImage(changes.image);
@@ -563,9 +590,45 @@ export class Cookidoo {
       workStatus: changes.workStatus ?? current.workStatus,
       requiresAnnotationsCheck: changes.requiresAnnotationsCheck ?? current.requiresAnnotationsCheck,
     });
-    const p = await this.resolvePaths();
-    await this.sendJson('PATCH', fill(p.customRecipe, { ...this.lang(), id }), payload);
+    // Only the sections that change: Cookidoo takes one per PATCH and limits how many
+    // updates a recipe gets in a short time.
+    let before: Record<string, unknown> | null;
+    try {
+      before = buildCustomRecipePayload(current);
+    } catch {
+      before = null; // The stored recipe doesn't validate: send every section.
+    }
+    const changed = splitCustomRecipePayload(
+      payload,
+      (s) => before === null || Object.keys(s).some((k) => JSON.stringify(s[k]) !== JSON.stringify(before[k])),
+    );
+    await this.patchSections(id, changed);
     return this.getCustomRecipe(id);
+  }
+
+  /**
+   * One PATCH per section, in order; stops at the first one Cookidoo rejects. On a
+   * `newRecipe`, the first PATCH waits for the recipe to be ready (see NEW_RECIPE_TRIES).
+   */
+  private async patchSections(
+    id: string,
+    sections: Record<string, unknown>[],
+    { newRecipe = false } = {},
+  ): Promise<void> {
+    const p = await this.resolvePaths();
+    const path = fill(p.customRecipe, { ...this.lang(), id });
+    if (newRecipe && sections.length) await this.sleep(NEW_RECIPE_WAIT_MS);
+    for (const [i, section] of sections.entries()) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await this.sendJson('PATCH', path, section);
+          break;
+        } catch (e) {
+          if (!newRecipe || i > 0 || attempt >= NEW_RECIPE_TRIES || !isNotReadyYet(e)) throw e;
+          await this.sleep(NEW_RECIPE_RETRY_MS);
+        }
+      }
+    }
   }
 
   /**

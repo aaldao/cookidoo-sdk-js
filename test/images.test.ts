@@ -283,10 +283,9 @@ test('later updates keep the uploaded photo and its ownership', async () => {
     const current = await c.getCustomRecipe(ID);
     assert.equal(current.imageOwnedByUser, owned);
     await c.updateCustomRecipe(ID, { name: 'Vongole con foto' });
-    const patch = JSON.parse(api().find((x) => x.method === 'PATCH')!.body ?? '') as Record<string, unknown>;
-    assert.equal(patch.name, 'Vongole con foto');
-    assert.equal(patch.image, `${PUBLIC_ID}.jpg`);
-    assert.equal(patch.isImageOwnedByUser, owned);
+    // Only the name changes: the photo and its ownership aren't sent, so they stay.
+    const patches = api().filter((x) => x.method === 'PATCH').map((x) => JSON.parse(x.body ?? '') as unknown);
+    assert.deepEqual(patches, [{ name: 'Vongole con foto' }]);
   }
 });
 
