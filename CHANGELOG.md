@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2
+
+- **Saving recipes works again.** Since 2026-12-16 Cookidoo rejected every `createCustomRecipe` and `updateCustomRecipe` with HTTP 400 `{"code":"clientError"}` ("Lo sentimos, ha ocurrido un problema."), with no field named. Two changes on Cookidoo's side, found by comparing with its website on a real account (2026-12-18):
+  - **One section per PATCH.** A PATCH may change only one part of a recipe: `name`, `image` with `isImageOwnedByUser`, `tools`, `yield`, the three times together, `ingredients`, `instructions`, `hints`, `workStatus` or `recipeMetadata`, as the website's editor does. Any two of them together, or the full payload, get the 400. Recipes are now saved one section per PATCH: on create, only the sections a new recipe doesn't already have (the name comes with the POST; no photo, no hints, `PRIVATE` and no annotations check are skipped); on update, only the sections that changed.
+  - **New recipes need a moment.** For about 2.3 s after the POST, any PATCH to the new recipe gets the same 400. `createCustomRecipe` now waits 2 s, then tries again every second while Cookidoo answers `clientError`, for about 10 s, before giving up with `IncompleteCustomRecipeError`.
+- `CookidooOptions.sleep` replaces the wait (for tests).
+- Verified on a real account (cookidoo.international, es): a 9-ingredient, 15-step recipe with ingredient chips, TTS and dough mode saved with the new flow (POST, first PATCH ready at about 3 s, 6 sections, all 200) and reads back complete.
+
 ## 0.6.1
 
 - **Annotation times in halves:** times were read as whole seconds, so a turbo of 0.5 s came back without a time, and saving the recipe again (`updateCustomRecipe`) was rejected by Cookidoo with HTTP 400. Times are now read as they are (0.5, 1.5). Found editing a real recipe from CookiLab; verified on a real account (2026-10-05).

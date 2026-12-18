@@ -213,7 +213,7 @@ test('invalid recipes are rejected before any request', async () => {
 // ---------------------------------------------------------------------------
 // Client flows
 
-test('create: empty recipe, fill it in with PATCH, reload it', async () => {
+test('create: empty recipe, one PATCH per section it still needs, reload it', async () => {
   const { c, api } = client((x) => {
     if (x.method === 'POST') return { status: 200, body: { recipeId: ID } };
     if (x.method === 'PATCH') return { status: 204 };
@@ -224,15 +224,41 @@ test('create: empty recipe, fill it in with PATCH, reload it', async () => {
   const calls = api();
   assert.deepEqual(calls.map((x) => [x.method, path(x.url)]), [
     ['POST', 'created-recipes/es'],
-    ['PATCH', `created-recipes/es/${ID}`],
+    ...Array.from({ length: 5 }, () => ['PATCH', `created-recipes/es/${ID}`]),
     ['GET', `created-recipes/es/${ID}`],
   ]);
   assert.deepEqual(JSON.parse(calls[0].body ?? ''), { recipeName: 'Pan casero' });
-  const patch = JSON.parse(calls[1].body ?? '') as Record<string, unknown>;
-  assert.deepEqual(patch.tools, ['TM7']);
-  assert.deepEqual(patch.yield, { value: 1, unitText: 'portion' });
-  assert.equal(patch.workStatus, 'PRIVATE');
-  assert.equal(calls[2].accept, ACCEPT_FULL);
+  // Cookidoo takes one section per PATCH (since 2026-12-16). The name came with the POST;
+  // no photo, no hints, PRIVATE and no annotations check are what a new recipe already has.
+  assert.deepEqual(
+    calls.slice(1, -1).map((x) => JSON.parse(x.body ?? '') as unknown),
+    [
+      { tools: ['TM7'] },
+      { yield: { value: 1, unitText: 'portion' } },
+      { prepTime: 600, cookTime: 3000, totalTime: 3600 },
+      { ingredients: [{ type: 'INGREDIENT', text: '500 g harina' }, { type: 'INGREDIENT', text: '10 g sal' }] },
+      { instructions: [{ type: 'STEP', text: 'Mezclar todo.' }] },
+    ],
+  );
+  assert.equal(calls.at(-1)!.accept, ACCEPT_FULL);
+});
+
+test('create: sends hints, a shared status and the annotations check only when set', async () => {
+  const { c, api } = client((x) => {
+    if (x.method === 'POST') return { status: 200, body: { recipeId: ID } };
+    if (x.method === 'PATCH') return { status: 204 };
+    return { status: 200, body: RECIPE };
+  });
+  await c.createCustomRecipe({ ...minimal, hints: ['Usar harina 0000.'], workStatus: 'PUBLIC', requiresAnnotationsCheck: true });
+  const bodies = api()
+    .filter((x) => x.method === 'PATCH')
+    .map((x) => JSON.parse(x.body ?? '') as Record<string, unknown>);
+  assert.deepEqual(bodies.slice(5), [
+    { hints: 'Usar harina 0000.' },
+    { workStatus: 'PUBLIC' },
+    { recipeMetadata: { requiresAnnotationsCheck: true } },
+  ]);
+  for (const b of bodies) assert.equal(Object.keys(b).length === 1 || 'prepTime' in b, true);
 });
 
 test('create: if filling in fails, the error carries the orphaned recipe id', async () => {
@@ -261,20 +287,78 @@ test('create: if filling in fails, the error carries the orphaned recipe id', as
   });
 });
 
-test('update: keeps the fields not given, and the steps round-trip', async () => {
+test('update: one PATCH per changed section, the rest keep their value', async () => {
   const { c, api } = client((x) => (x.method === 'PATCH' ? { status: 200 } : { status: 200, body: RECIPE }));
-  await c.updateCustomRecipe(ID, { name: 'Vongole de la casa' });
+  await c.updateCustomRecipe(ID, { name: 'Vongole de la casa', totalTime: 2400 });
   const calls = api();
-  assert.deepEqual(calls.map((x) => x.method), ['GET', 'PATCH', 'GET']);
-  const patch = JSON.parse(calls[1].body ?? '') as Record<string, unknown>;
-  assert.equal(patch.name, 'Vongole de la casa');
-  assert.equal(patch.prepTime, 600);
-  assert.equal(patch.totalTime, 1800);
-  assert.deepEqual(patch.tools, ['TM7', 'TM6', 'TM5']);
-  // Vorwerk's photo can't be recovered as a customer-recipe path, so it's dropped (as in cookidoo-api).
-  assert.equal(patch.image, null);
-  assert.equal((patch.ingredients as unknown[]).length, 10);
-  assert.equal((patch.instructions as unknown[]).length, 2);
+  assert.deepEqual(calls.map((x) => x.method), ['GET', 'PATCH', 'PATCH', 'GET']);
+  assert.deepEqual(JSON.parse(calls[1].body ?? ''), { name: 'Vongole de la casa' });
+  assert.deepEqual(JSON.parse(calls[2].body ?? ''), { prepTime: 600, cookTime: 1800, totalTime: 2400 });
+});
+
+test('update: the steps round-trip, so saving them unchanged sends nothing', async () => {
+  const { c, api } = client((x) => (x.method === 'PATCH' ? { status: 200 } : { status: 200, body: RECIPE }));
+  const current = await c.getCustomRecipe(ID);
+  await c.updateCustomRecipe(ID, { ingredients: current.ingredients, instructions: current.instructions });
+  assert.equal(api().filter((x) => x.method === 'PATCH').length, 0);
+});
+
+test('create: waits for the new recipe to be ready before the first PATCH', async () => {
+  // Cookidoo answers 400 "clientError" for about 2 s after the POST (2026-12-18).
+  const NOT_READY = { status: 400, body: { statusCode: 400, error: 'Bad Request', message: 'Lo sentimos, ha ocurrido un problema.', code: 'clientError' } };
+  let patches = 0;
+  const f = fakeFetch((x) => {
+    if (x.url.endsWith('.well-known/home')) return { status: 404 };
+    if (x.method === 'POST') return { status: 200, body: { recipeId: ID } };
+    if (x.method === 'PATCH') return ++patches <= 3 ? NOT_READY : { status: 204 };
+    return { status: 200, body: RECIPE };
+  });
+  const waits: number[] = [];
+  const c = new Cookidoo({
+    localization: URUGUAY,
+    fetch: f.fetch,
+    tokenStore: memoryTokenStore({ accessToken: 't', refreshToken: 'r', expiresAt: Date.now() / 1000 + 9999 }),
+    sleep: (ms) => {
+      waits.push(ms);
+      return Promise.resolve();
+    },
+  });
+  await c.createCustomRecipe(minimal);
+  assert.deepEqual(waits, [2000, 1000, 1000, 1000]);
+  // 3 tries of the first section while it wasn't ready, then the 5 sections.
+  assert.equal(patches, 8);
+});
+
+test('create: gives up if the new recipe never gets ready, and keeps its id', async () => {
+  const f = fakeFetch((x) => {
+    if (x.url.endsWith('.well-known/home')) return { status: 404 };
+    if (x.method === 'POST') return { status: 200, body: { recipeId: 'orphan' } };
+    return { status: 400, body: { code: 'clientError' } };
+  });
+  let waits = 0;
+  const c = new Cookidoo({
+    localization: URUGUAY,
+    fetch: f.fetch,
+    tokenStore: memoryTokenStore({ accessToken: 't', refreshToken: 'r', expiresAt: Date.now() / 1000 + 9999 }),
+    sleep: () => {
+      waits++;
+      return Promise.resolve();
+    },
+  });
+  await assert.rejects(c.createCustomRecipe(minimal), (e: unknown) => e instanceof IncompleteCustomRecipeError && e.recipeId === 'orphan');
+  assert.equal(waits, 9);
+  assert.equal(f.calls.filter((x) => x.method === 'PATCH').length, 9);
+});
+
+test('a rejected section stops the rest', async () => {
+  let patches = 0;
+  const { c, api } = client((x) => {
+    if (x.method === 'POST') return { status: 200, body: { recipeId: 'orphan' } };
+    if (x.method === 'PATCH') return ++patches === 2 ? { status: 400, body: { code: 'clientError' } } : { status: 204 };
+    return { status: 200, body: RECIPE };
+  });
+  await assert.rejects(c.createCustomRecipe(minimal), IncompleteCustomRecipeError);
+  assert.equal(api().filter((x) => x.method === 'PATCH').length, 2);
 });
 
 test('copy, list and remove', async () => {

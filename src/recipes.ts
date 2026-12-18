@@ -600,3 +600,51 @@ export function buildCustomRecipePayload(r: PayloadInput): Json {
     recipeMetadata: { requiresAnnotationsCheck: r.requiresAnnotationsCheck },
   };
 }
+
+/**
+ * The parts of a recipe that Cookidoo saves together. Since 2026-12-16 a PATCH to a
+ * recipe in "My recipes" may change only one of them (the website's editor sends one
+ * per edit): `{ name, hints }` or the whole payload get HTTP 400 "clientError", while
+ * each part on its own, the image with its ownership flag, and the three times
+ * together are accepted.
+ */
+export const CUSTOM_RECIPE_SECTIONS = [
+  ['name'],
+  ['image', 'isImageOwnedByUser'],
+  ['tools'],
+  ['yield'],
+  ['prepTime', 'cookTime', 'totalTime'],
+  ['ingredients'],
+  ['instructions'],
+  ['hints'],
+  ['workStatus'],
+  ['recipeMetadata'],
+] as const;
+
+/**
+ * Splits a payload from `buildCustomRecipePayload` into one PATCH body per section,
+ * in the order they must be sent. `keep` drops the sections that don't need sending.
+ */
+export function splitCustomRecipePayload(payload: Json, keep: (section: Json) => boolean = () => true): Json[] {
+  return CUSTOM_RECIPE_SECTIONS.map((keys) => {
+    const section: Json = {};
+    for (const k of keys) if (k in payload) section[k] = payload[k];
+    return section;
+  }).filter((s) => Object.keys(s).length > 0 && keep(s));
+}
+
+/**
+ * The sections a recipe just created with `{ recipeName }` still needs: Cookidoo
+ * already has its name, no photo, no hints, PRIVATE and no annotations check.
+ */
+export function isNewRecipeSectionNeeded(section: Json): boolean {
+  if ('name' in section) return false;
+  if ('image' in section) return section.image !== null;
+  if ('hints' in section) return section.hints !== '';
+  if ('workStatus' in section) return section.workStatus !== 'PRIVATE';
+  if ('recipeMetadata' in section) {
+    const m = section.recipeMetadata;
+    return isObj(m) && m.requiresAnnotationsCheck === true;
+  }
+  return true;
+}
