@@ -1,6 +1,6 @@
 {
   "name": "cookidoo-sdk-js",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "Unofficial JavaScript/TypeScript client for Cookidoo. Runs on Node, React Native/Expo and any environment with fetch.",
   "license": "MIT",
   "repository": {
@@ -30,7 +30,8 @@
     "prepublishOnly": "npm run typecheck && npm run lint && npm test",
     "test": "node --test \"test/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "smoke": "node scripts/smoke.ts"
   },
   "keywords": [
     "cookidoo",
@@ -46,5 +47,6 @@
     "eslint": "^10.11.0",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.71.0"
-  }
+  },
+  "sideEffects": false
 }

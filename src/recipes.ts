@@ -4,6 +4,12 @@
  * Cookidoo._build_custom_recipe_payload / _process_recipe_steps).
  */
 
+import { originOf } from './url.ts';
+import { IncompleteCustomRecipeError, RecipeValidationError, UnexpectedResponseError } from './errors.ts';
+
+// Kept here too for code that imports them from this module.
+export { IncompleteCustomRecipeError, RecipeValidationError };
+
 /** Allows the known values while still accepting new ones Vorwerk may add. */
 type Loose<T extends string> = T | (string & {});
 
@@ -35,6 +41,16 @@ export type YieldUnit = Loose<(typeof YIELD_UNITS)[number]>;
 
 /** The largest yield Cookidoo's editor accepts; amounts go in quarters (1.5 litres, 2.75 jars). */
 export const MAX_YIELD = 9999;
+
+/**
+ * The longest recipe name Cookidoo accepts, in characters (Unicode code points: its API
+ * validates with JSON Schema `maxLength`). Longer names get HTTP 400 "body/recipeName must NOT
+ * have more than 120 characters".
+ */
+export const MAX_RECIPE_NAME_LENGTH = 120;
+
+/** Length in code points, as JSON Schema counts it: an emoji is one, not two UTF-16 units. */
+const codePoints = (s: string): number => s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '_').length;
 export type Speed = Loose<
   | 'soft'
   | '0.5' | '1' | '1.5' | '2' | '2.5' | '3' | '3.5' | '4' | '4.5' | '5'
@@ -176,29 +192,6 @@ export type NewCustomRecipe = {
 /** Fields left out keep their current value. */
 export type CustomRecipeUpdate = Partial<NewCustomRecipe> & { imageOwnedByUser?: boolean };
 
-/** Local validation failed; nothing was sent to Cookidoo. */
-export class RecipeValidationError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'RecipeValidationError';
-  }
-}
-
-/**
- * The recipe was created on Cookidoo but filling in its content (or reloading
- * it) failed. The empty recipe stays in the account: retry with
- * `updateCustomRecipe(recipeId, …)` or delete it. `cause` holds the original
- * error (possibly an AuthRequiredError).
- */
-export class IncompleteCustomRecipeError extends Error {
-  readonly recipeId: string;
-  constructor(recipeId: string, cause: unknown) {
-    super(`Custom recipe ${recipeId} was created but could not be filled in`, { cause });
-    this.name = 'IncompleteCustomRecipeError';
-    this.recipeId = recipeId;
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Images
 
@@ -324,13 +317,10 @@ export function appendImageFile(form: FormLike, image: RecipeImage): void {
 export function imageForPayload(image: string | null | undefined): string | null {
   if (!image) return null;
   if (IMAGE_RE.test(image)) return image;
-  let path: string;
-  try {
-    path = new URL(image).pathname;
-  } catch {
-    return null;
-  }
-  return IMAGE_PATH_RE.exec(path)?.[1] ?? null;
+  // The URL's path, without `URL`: React Native's own implementation lacks `pathname`.
+  const m = /^https?:\/\/[^/?#]+(\/[^?#]*)?/i.exec(image);
+  if (!m) return null;
+  return IMAGE_PATH_RE.exec(m[1] ?? '')?.[1] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -449,7 +439,7 @@ function parseIngredients(value: unknown): string[] {
 /** `siteUrl` is the localization's apiEndpoint, used to build `url`. */
 export function parseCustomRecipe(json: unknown, siteUrl: string, language: string): CustomRecipe {
   if (!isObj(json) || typeof json.recipeId !== 'string' || !isObj(json.recipeContent)) {
-    throw new Error('Unexpected custom recipe response');
+    throw new UnexpectedResponseError('Unexpected custom recipe response');
   }
   const c = json.recipeContent;
   const rawImage = str(c.image);
@@ -477,7 +467,7 @@ export function parseCustomRecipe(json: unknown, siteUrl: string, language: stri
     thumbnail: rawImage ? rawImage.replace('{transformation}', 't_web_shared_recipe_221x240') : null,
     // Written as isImageOwnedByUser; Cookidoo reads it back as isImageCopyrightOwned.
     imageOwnedByUser: (c.isImageOwnedByUser ?? c.isImageCopyrightOwned) === true,
-    url: `${new URL(siteUrl).origin}/created-recipes/${language}/${json.recipeId}`,
+    url: `${originOf(siteUrl) ?? siteUrl.replace(/\/+$/, '')}/created-recipes/${language}/${encodeURIComponent(json.recipeId)}`,
     workStatus: str(json.workStatus) ?? 'PRIVATE',
     requiresAnnotationsCheck: metadata.requiresAnnotationsCheck === true,
   };
@@ -572,7 +562,12 @@ type PayloadInput = Required<Omit<NewCustomRecipe, 'image'>> & {
 
 /** Builds and validates the full PATCH payload. */
 export function buildCustomRecipePayload(r: PayloadInput): Json {
-  if (!r.name.trim()) throw new RecipeValidationError('Recipe name must not be empty.');
+  if (typeof r.name !== 'string' || !r.name.trim()) throw new RecipeValidationError('Recipe name must not be empty.');
+  if (codePoints(r.name) > MAX_RECIPE_NAME_LENGTH) {
+    throw new RecipeValidationError(
+      `Recipe name must be at most ${String(MAX_RECIPE_NAME_LENGTH)} characters (it has ${String(codePoints(r.name))}).`,
+    );
+  }
   if (!(r.servingSize > 0)) throw new RecipeValidationError('Recipe servings must be greater than zero.');
   if (r.servingSize > MAX_YIELD) {
     throw new RecipeValidationError(`Recipe servings must be at most ${String(MAX_YIELD)}.`);

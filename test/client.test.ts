@@ -82,8 +82,8 @@ test('uses the paths discovered in .well-known/home', async () => {
 test('on a 401 it refreshes once, stores the rotated token and retries', async () => {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration'))
-      return { status: 200, body: { authorization_endpoint: 'https://ciam/auth', token_endpoint: 'https://ciam/token' } };
-    if (c.url === 'https://ciam/token')
+      return { status: 200, body: { authorization_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/auth', token_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/token' } };
+    if (c.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token')
       return { status: 200, body: { access_token: 'new', refresh_token: 'r2', expires_in: 43200 } };
     if (c.url.endsWith('.well-known/home')) return { status: 404 };
     if (c.auth === 'Bearer old') return { status: 401 };
@@ -97,16 +97,16 @@ test('on a 401 it refreshes once, stores the rotated token and retries', async (
 
   const week = await c.getWeek(new Date(2026, 8, 29));
   assert.deepEqual(week, [{ day: '2026-09-29', title: '29.09.2026', recipes: [{ id: 'r', name: 'Flan', custom: false }] }]);
-  assert.equal(f.calls.filter((x) => x.url === 'https://ciam/token').length, 1);
-  assert.match(f.calls.find((x) => x.url === 'https://ciam/token')!.body!, /refresh_token=r1/);
+  assert.equal(f.calls.filter((x) => x.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token').length, 1);
+  assert.match(f.calls.find((x) => x.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token')!.body!, /refresh_token=r1/);
   assert.equal((await store.load())?.refreshToken, 'r2');
 });
 
 test('if the 401 persists after refreshing, it requires login', async () => {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration'))
-      return { status: 200, body: { authorization_endpoint: 'https://ciam/auth', token_endpoint: 'https://ciam/token' } };
-    if (c.url === 'https://ciam/token') return { status: 200, body: { access_token: 'x', refresh_token: 'r2' } };
+      return { status: 200, body: { authorization_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/auth', token_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/token' } };
+    if (c.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token') return { status: 200, body: { access_token: 'x', refresh_token: 'r2' } };
     if (c.url.endsWith('.well-known/home')) return { status: 404 };
     return { status: 401 };
   });
@@ -122,7 +122,7 @@ test('if the 401 persists after refreshing, it requires login', async () => {
 test('login: PKCE URL, and the code is exchanged for tokens', async () => {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration'))
-      return { status: 200, body: { authorization_endpoint: 'https://ciam/auth', token_endpoint: 'https://ciam/token' } };
+      return { status: 200, body: { authorization_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/auth', token_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/token' } };
     return { status: 200, body: { access_token: 'a', refresh_token: 'r', expires_in: 43200 } };
   });
   const store = memoryTokenStore();
@@ -175,15 +175,15 @@ test('getUserInfo rejects a response without a profile', async () => {
 });
 
 const OIDC = {
-  authorization_endpoint: 'https://ciam/auth',
-  token_endpoint: 'https://ciam/token',
-  userinfo_endpoint: 'https://ciam/userinfo',
+  authorization_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/auth',
+  token_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/token',
+  userinfo_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/userinfo',
 };
 
 test('getAccount reads the Vorwerk account from the OIDC userinfo endpoint', async () => {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration')) return { status: 200, body: OIDC };
-    if (c.url === 'https://ciam/userinfo' && c.auth === 'Bearer t')
+    if (c.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/userinfo' && c.auth === 'Bearer t')
       return {
         status: 200,
         body: {
@@ -224,7 +224,7 @@ test('getAccount reads the Vorwerk account from the OIDC userinfo endpoint', asy
 test('getAccount refreshes the token on a 401 like any other request', async () => {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration')) return { status: 200, body: OIDC };
-    if (c.url === 'https://ciam/token') return { status: 200, body: { access_token: 'new', refresh_token: 'r2' } };
+    if (c.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token') return { status: 200, body: { access_token: 'new', refresh_token: 'r2' } };
     if (c.auth === 'Bearer old') return { status: 401 };
     return { status: 200, body: { sub: 's1', email: 'jane@example.com' } };
   });

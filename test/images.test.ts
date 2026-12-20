@@ -11,7 +11,7 @@ import { LIST_RESPONSE } from './fixtures/custom-recipes.ts';
 const RECIPE = LIST_RESPONSE.items[0];
 const ID = RECIPE.recipeId;
 const CLOUDINARY = 'https://api-eu.cloudinary.com/v1_1/vorwerk-users-gc/image/upload';
-const PUBLIC_ID = 'prod/img/customer-recipe/w4wyke7twqrhvlecv15q';
+const PUBLIC_ID = 'prod/img/customer-recipe/sampleuploadid000001';
 const DISPLAY = `https://ugc.assets.tmecosys.com/image/upload/{transformation}/${PUBLIC_ID}.jpg`;
 
 /** The recipe as Cookidoo returns it once it has the uploaded photo. */
@@ -28,7 +28,7 @@ const isDiscovery = (c: Call) => c.url.endsWith('.well-known/home');
 
 type Reply = { status: number; body?: unknown };
 
-/** Cookidoo + Cloudinary as observed on a real account (2026-10-04). */
+/** Cookidoo + Cloudinary as the live API answers an upload (2026-10-04). */
 function happy(c: Call): Reply {
   if (c.url.endsWith('/image/signature')) return { status: 200, body: { signature: 'sig123' } };
   if (c.url === CLOUDINARY) return { status: 200, body: { public_id: PUBLIC_ID, format: 'jpg', secure_url: 'https://x' } };
@@ -39,8 +39,8 @@ function happy(c: Call): Reply {
 function client(respond: (c: Call) => Reply = happy, accessToken = 't') {
   const f = fakeFetch((c) => {
     if (c.url.includes('openid-configuration'))
-      return { status: 200, body: { authorization_endpoint: 'https://ciam/auth', token_endpoint: 'https://ciam/token' } };
-    if (c.url === 'https://ciam/token') return { status: 200, body: { access_token: 'new', refresh_token: 'r2' } };
+      return { status: 200, body: { authorization_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/auth', token_endpoint: 'https://ciam.prod.cookidoo.vorwerk-digital.com/token' } };
+    if (c.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token') return { status: 200, body: { access_token: 'new', refresh_token: 'r2' } };
     return isDiscovery(c) ? { status: 404 } : respond(c);
   });
   const c = new Cookidoo({
@@ -49,7 +49,7 @@ function client(respond: (c: Call) => Reply = happy, accessToken = 't') {
     tokenStore: memoryTokenStore({ accessToken, refreshToken: 'r', expiresAt: later() }),
   });
   const api = () =>
-    f.calls.filter((x) => !isDiscovery(x) && !x.url.includes('openid-configuration') && x.url !== 'https://ciam/token');
+    f.calls.filter((x) => !isDiscovery(x) && !x.url.includes('openid-configuration') && x.url !== 'https://ciam.prod.cookidoo.vorwerk-digital.com/token');
   return { c, f, api };
 }
 
@@ -240,7 +240,7 @@ test('a failed upload leaves the recipe untouched', async () => {
       return true;
     });
     assert.deepEqual(api().map((x) => where(x).join(' ')), sequence, name);
-    assert.equal(f.calls.filter((x) => x.url === 'https://ciam/token').length, 0, name);
+    assert.equal(f.calls.filter((x) => x.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token').length, 0, name);
   }
 });
 
@@ -258,7 +258,7 @@ test('an unexpected signature or Cloudinary response stops before the PATCH', as
 test('on a 401 from Cookidoo it refreshes once and retries, like any other request', async () => {
   const { c, f, api } = client((x) => (x.auth === 'Bearer old' ? { status: 401 } : happy(x)), 'old');
   await c.uploadCustomRecipeImage(ID, { data: JPEG, mimeType: 'image/jpeg' });
-  assert.equal(f.calls.filter((x) => x.url === 'https://ciam/token').length, 1);
+  assert.equal(f.calls.filter((x) => x.url === 'https://ciam.prod.cookidoo.vorwerk-digital.com/token').length, 1);
   assert.deepEqual(api().map((x) => [...where(x), x.auth]), [
     ['POST', 'created-recipes/es/image/signature', 'Bearer old'],
     ['POST', 'created-recipes/es/image/signature', 'Bearer new'],
