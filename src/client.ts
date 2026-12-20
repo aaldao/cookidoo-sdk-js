@@ -1,23 +1,24 @@
-import {
-  AuthRequiredError,
-  CookidooHttpError,
-  memoryTokenStore,
-  Session,
-  type PendingLogin,
-  type TokenStore,
-  type Tokens,
-} from './auth.ts';
+import { memoryTokenStore, Session, type PendingLogin, type TokenStore, type Tokens } from './auth.ts';
 import { DEFAULT_USER_AGENT, type Localization } from './config.ts';
+import { discoverEndpoints, fill, type Discovery, type Endpoint, type Endpoints } from './endpoints.ts';
+import { AuthRequiredError, CookidooError, CookidooHttpError, IncompleteCustomRecipeError, RecipeValidationError, UnexpectedResponseError } from './errors.ts';
+import {
+  isoDate,
+  toAccount,
+  toAddedItems,
+  toShoppingList,
+  toSubscription,
+  toUserInfo,
+  toWeek,
+} from './mappers.ts';
 import { webCrypto, type CryptoAdapter } from './pkce.ts';
 import {
   appendImageFile,
   buildCustomRecipePayload,
   imageForPayload,
-  IncompleteCustomRecipeError,
   isCustomerImageUrl,
   isNewRecipeSectionNeeded,
   parseCustomRecipe,
-  RecipeValidationError,
   splitCustomRecipePayload,
   validateImage,
   validateRecipeImage,
@@ -26,230 +27,10 @@ import {
   type NewCustomRecipe,
   type RecipeImage,
 } from './recipes.ts';
-import { cleanIngredientName } from './shopping.ts';
-import type {
-  Account,
-  Amount,
-  OwnershipChange,
-  ShoppingItem,
-  ShoppingList,
-  Subscription,
-  UserInfo,
-  WeekDay,
-} from './types.ts';
+import { DEFAULT_TIMEOUT_MS, DEFAULT_UPLOAD_TIMEOUT_MS, parseJsonBody, Transport, withTimeout, type Method } from './transport.ts';
+import type { Account, OwnershipChange, ShoppingItem, ShoppingList, Subscription, UserInfo, WeekDay } from './types.ts';
 
-// ---------------------------------------------------------------------------
-// Raw API types (subset of raw_types.py in cookidoo-api)
-
-type Quantity = { value?: number | null; from?: number | null; to?: number | null } | null;
-
-type ItemJSON = {
-  id: string;
-  ingredientNotation: string;
-  isOwned: boolean;
-  quantity: Quantity;
-  unitNotation: string | null;
-  preparation?: string;
-};
-
-type RecipeJSON = { id: string; title: string; recipeIngredientGroups: ItemJSON[] };
-type AdditionalItemJSON = { id: string; name: string; isOwned: boolean };
-type PantryJSON = {
-  recipes: RecipeJSON[];
-  customerRecipes: RecipeJSON[];
-  additionalItems: AdditionalItemJSON[];
-};
-
-type CommunityProfileJSON = {
-  id?: unknown;
-  isPublic?: unknown;
-  userInfo?: { username?: unknown; description?: unknown; picture?: unknown };
-};
-
-/** OIDC userinfo, plus Vorwerk's own fields. */
-type AccountJSON = {
-  sub?: unknown;
-  email?: unknown;
-  email_verified?: unknown;
-  name?: unknown;
-  given_name?: unknown;
-  family_name?: unknown;
-  preferred_username?: unknown;
-  picture?: unknown;
-  locale?: unknown;
-  createdTime?: unknown;
-  customFields?: { country_of_residence?: unknown };
-};
-
-type SubscriptionJSON = {
-  active?: unknown;
-  status?: unknown;
-  type?: unknown;
-  extendedType?: unknown;
-  subscriptionLevel?: unknown;
-  subscriptionSource?: unknown;
-  startDate?: unknown;
-  expires?: unknown;
-};
-
-/** A day of the enhanced week: Cookidoo's recipes and the user's own, each with its title. */
-type CalendarDayJSON = {
-  id: string;
-  title: string;
-  dayKey: string;
-  plannedRecipes?: { recipeId: string; recipeType?: string; title: string }[];
-};
-
-// ---------------------------------------------------------------------------
-// Endpoint discovery (.well-known/home, like well_known.py in cookidoo-api)
-
-const RELS = {
-  userProfile: {
-    service: 'community/profile',
-    rel: 'community-profile:user-private-profile',
-    fallback: 'community/profile/{language}',
-  },
-  subscriptions: {
-    service: 'ownership',
-    rel: 'ownership:subscriptions',
-    fallback: 'ownership/subscriptions',
-  },
-  pantryHome: { service: 'shopping', rel: 'pantry:home', fallback: 'shopping/{language}' },
-  // The enhanced week names the user's own recipes too; the plain one only lists their ids.
-  myWeek: {
-    service: 'planning',
-    rel: 'planning:api-my-week-enhanced-from-date',
-    fallback: 'planning/{language}/api/my-week-enhanced/{day}',
-  },
-  myDay: { service: 'planning', rel: 'planning:api-my-day', fallback: 'planning/{language}/api/my-day' },
-  myDayRecipe: {
-    service: 'planning',
-    rel: 'planning:api-my-day-recipes',
-    fallback: 'planning/{language}/api/my-day/{day}/recipes/{id}',
-  },
-  ingredientsOwnership: {
-    service: 'shopping',
-    rel: 'pantry:edit-ingredients-ownership',
-    fallback: 'shopping/{language}/owned-ingredients/ownership/edit',
-  },
-  additionalAdd: {
-    service: 'shopping',
-    rel: 'pantry:add-additional-items-v2',
-    fallback: 'shopping/{language}/additional-items/add',
-  },
-  additionalEdit: {
-    service: 'shopping',
-    rel: 'pantry:edit-additional-items',
-    fallback: 'shopping/{language}/additional-items/edit',
-  },
-  additionalOwnership: {
-    service: 'shopping',
-    rel: 'pantry:edit-additional-items-ownership',
-    fallback: 'shopping/{language}/additional-items/ownership/edit',
-  },
-  additionalRemove: {
-    service: 'shopping',
-    rel: 'pantry:remove-additional-items',
-    fallback: 'shopping/{language}/additional-items/remove',
-  },
-  recipeDetails: {
-    service: 'recipes/recipe',
-    rel: 'recipe:details',
-    fallback: 'recipes/recipe/{language}/{id}',
-  },
-  customRecipes: {
-    service: 'created-recipes',
-    rel: 'customer-recipes:recipe-create',
-    fallback: 'created-recipes/{language}',
-  },
-  customRecipe: {
-    service: 'created-recipes',
-    rel: 'customer-recipes:recipe-details',
-    fallback: 'created-recipes/{language}/{id}',
-  },
-} as const;
-type RelKey = keyof typeof RELS;
-type HalLink = { href?: unknown };
-
-/**
- * Cookidoo's token names, mapped to the names of ours they may stand for. A
- * known token must line up with one of them; an unknown one is substituted by
- * position (same rules as well_known.py in cookidoo-api).
- */
-const TOKEN_ALIASES: Record<string, string[]> = {
-  lang: ['language', 'locale'],
-  id: ['id'],
-  dayKey: ['day'],
-  recipeId: ['recipe'],
-};
-const TOKEN_RE = /\{(\/?)([A-Za-z0-9_]+)\}/g;
-
-/**
- * Turns a discovered HAL href into our template `shape`: keeps the live path
- * segments, drops the host and {?query}, and uses our variable names. Returns
- * null if the variables don't line up with the shape.
- */
-export function normalizeHref(href: string, shape: string): string | null {
-  const path = href.replace(/^https?:\/\/[^/]+/, '').replace(/\{[?&].*$/, '');
-  const ours = [...shape.matchAll(TOKEN_RE)].map((m) => m[2]);
-  const theirs = [...path.matchAll(TOKEN_RE)].map((m) => m[2]);
-  if (ours.length !== theirs.length) return null;
-  if (theirs.some((name, i) => TOKEN_ALIASES[name] && !TOKEN_ALIASES[name].includes(ours[i]))) {
-    return null;
-  }
-  let i = 0;
-  return path.replace(TOKEN_RE, (_m, slash: string) => `${slash}{${ours[i++]}}`).replace(/^\/+/, '');
-}
-
-function fill(template: string, vars: Record<string, string>): string {
-  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (_m, name: string) => {
-    if (!(name in vars)) throw new Error(`Missing variable ${name} in ${template}`);
-    return encodeURIComponent(vars[name]);
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Conversion to the public types
-
-function toAmount(q: Quantity): Amount {
-  if (!q) return null;
-  if (q.value) return { min: q.value, max: q.value };
-  if (q.from && q.to) return { min: q.from, max: q.to };
-  return null;
-}
-
-function quantityText(a: Amount): string {
-  if (!a) return '';
-  return a.min === a.max ? String(a.min) : `${a.min} - ${a.max}`;
-}
-
-function toIngredient(i: ItemJSON, recipeId?: string): ShoppingItem {
-  const amount = toAmount(i.quantity);
-  const unit = i.unitNotation ?? '';
-  return {
-    id: i.id,
-    name: cleanIngredientName(i.ingredientNotation),
-    detail: [quantityText(amount), unit].join(' ').trim(),
-    isOwned: i.isOwned,
-    amount,
-    unit,
-    recipeId,
-  };
-}
-
-function toAdditional(a: AdditionalItemJSON): ShoppingItem {
-  return { id: a.id, name: a.name, detail: '', isOwned: a.isOwned, amount: null, unit: '' };
-}
-
-const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-
-function isoDate(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-// ---------------------------------------------------------------------------
-// Client
+export { normalizeHref } from './endpoints.ts';
 
 export type CookidooOptions = {
   localization: Localization;
@@ -260,8 +41,17 @@ export type CookidooOptions = {
   /** Default: the global fetch. */
   fetch?: typeof fetch;
   userAgent?: string;
+  /**
+   * Longest a request may take, response included, before it's aborted with
+   * RequestTimeoutError. Default 30 000 ms; 0 or Infinity turns it off.
+   */
+  timeoutMs?: number;
+  /** The same for photo uploads. Default 120 000 ms. */
+  uploadTimeoutMs?: number;
   /** Default: setTimeout. Waits between tries while a new recipe gets ready (tests pass their own). */
   sleep?: (ms: number) => Promise<void>;
+  /** Default: Date.now. When to look for endpoints again after a failed discovery (tests pass their own). */
+  now?: () => number;
 };
 
 /**
@@ -274,31 +64,75 @@ const NEW_RECIPE_WAIT_MS = 2000;
 const NEW_RECIPE_RETRY_MS = 1000;
 const NEW_RECIPE_TRIES = 9;
 
+/**
+ * After a discovery that couldn't read every service (offline, 5xx), the known paths are used
+ * and discovery runs again this much later. Cookidoo serves those documents with max-age=300.
+ */
+const DISCOVERY_RETRY_MS = 5 * 60 * 1000;
+
 function isNotReadyYet(e: unknown): boolean {
-  if (!(e instanceof CookidooHttpError) || e.status !== 400) return false;
+  return e instanceof CookidooHttpError && e.status === 400 && e.code === 'clientError';
+}
+
+const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+function parseJsonOrNull(text: string): unknown {
   try {
-    return (JSON.parse(e.body) as { code?: unknown }).code === 'clientError';
+    return parseJsonBody(text, 'response');
   } catch {
-    return false;
+    return null;
   }
 }
 
+/**
+ * Reads a response with `mapper`. Anything unexpected while reading it is an
+ * UnexpectedResponseError: never a TypeError, which callers take for a network failure.
+ */
+function read<T>(what: string, mapper: () => T): T {
+  try {
+    return mapper();
+  } catch (e) {
+    if (e instanceof CookidooError) throw e;
+    throw new UnexpectedResponseError(`Unexpected ${what} response`, { cause: e });
+  }
+}
+
+function requireRecipeId(id: unknown, what = 'The recipe id'): string {
+  if (typeof id !== 'string' || !id.trim()) throw new RecipeValidationError(`${what} must not be empty.`);
+  return id;
+}
+
+/**
+ * Cookidoo client. One instance per user session: it queues its requests so that only one is
+ * in flight at a time, discovers the endpoints once, and refreshes the token when needed.
+ * Errors: see errors.ts (AuthRequiredError, CookidooHttpError and its subclasses, …).
+ */
 export class Cookidoo {
   readonly localization: Localization;
   private readonly session: Session;
+  private readonly transport: Transport;
   private readonly fetch: typeof fetch;
   private readonly userAgent: string;
   private readonly sleep: (ms: number) => Promise<void>;
-  private queue: Promise<unknown> = Promise.resolve();
-  private paths: Promise<Record<RelKey, string>> | null = null;
-  /** True if some endpoint couldn't be discovered and the known fallback path was used. */
-  usedFallbackPaths = false;
+  private readonly now: () => number;
+  private discovery: { result: Promise<Discovery>; retryAt: number } | null = null;
+  private lastDiscovery: Discovery | null = null;
 
   constructor(options: CookidooOptions) {
+    const loc = options.localization as Partial<Localization> | undefined;
+    if (!loc?.apiEndpoint || !loc.language || !loc.countryCode) {
+      throw new TypeError('`localization` needs countryCode, language and apiEndpoint (see localizationFor).');
+    }
     this.localization = options.localization;
-    this.fetch = (input, init) => (options.fetch ?? globalThis.fetch)(input, init);
+    // Bound late, so a fetch installed (or mocked) after the client is created is used.
+    const base: typeof fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.fetch = withTimeout(base, {
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      uploadTimeoutMs: options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS,
+    });
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.now = options.now ?? Date.now;
     let crypto = options.crypto;
     this.session = new Session({
       localization: options.localization,
@@ -311,6 +145,17 @@ export class Cookidoo {
       fetch: this.fetch,
       userAgent: this.userAgent,
     });
+    this.transport = new Transport({ baseUrl: options.localization.apiEndpoint, fetch: this.fetch, session: this.session });
+  }
+
+  /** True if some endpoint couldn't be discovered and its known path is used instead. */
+  get usedFallbackPaths(): boolean {
+    return (this.lastDiscovery?.fallbacks.length ?? 0) > 0;
+  }
+
+  /** The endpoints that use their known path because discovery didn't find them (for diagnostics). */
+  get fallbackEndpoints(): readonly Endpoint[] {
+    return this.lastDiscovery?.fallbacks ?? [];
   }
 
   // --- Session --------------------------------------------------------------
@@ -335,98 +180,45 @@ export class Cookidoo {
     }
   }
 
-  logout(): Promise<void> {
-    return this.session.logout();
+  /**
+   * Forgets the session on this device and asks Vorwerk to revoke it (best effort, a few
+   * seconds at most). `{ revoke: false }` only forgets it locally.
+   */
+  logout(options?: { revoke?: boolean }): Promise<void> {
+    return this.session.logout(options);
   }
 
   // --- Reading --------------------------------------------------------------
 
   /** The user's Cookidoo community profile: username, description and picture. */
   async getUserInfo(): Promise<UserInfo> {
-    const p = await this.resolvePaths();
-    const data = await this.getJson<CommunityProfileJSON | null>(fill(p.userProfile, this.lang()));
-    const info = data?.userInfo;
-    if (typeof data?.id !== 'string' || typeof info?.username !== 'string') {
-      throw new Error('Unexpected user info response');
-    }
-    return {
-      id: data.id,
-      username: info.username,
-      description: str(info.description),
-      picture: str(info.picture),
-      isPublic: data.isPublic === true,
-    };
+    const json = await this.call('GET', 'userProfile');
+    return read('user info', () => toUserInfo(json));
   }
 
   /** The Vorwerk account behind the login (OIDC userinfo): email, name, country… */
   async getAccount(): Promise<Account> {
-    const url = await this.serial(() => this.session.userInfoEndpoint());
-    const data = await this.getJson<AccountJSON | null>(url);
-    if (typeof data?.sub !== 'string' || typeof data.email !== 'string') {
-      throw new Error('Unexpected account response');
-    }
-    return {
-      id: data.sub,
-      email: data.email,
-      emailVerified: data.email_verified === true,
-      name: str(data.name),
-      givenName: str(data.given_name),
-      familyName: str(data.family_name),
-      username: str(data.preferred_username),
-      picture: str(data.picture),
-      locale: str(data.locale),
-      country: str(data.customFields?.country_of_residence),
-      createdAt: str(data.createdTime),
-    };
+    const url = await this.transport.serial(() => this.session.userInfoEndpoint());
+    // Discovery only accepts https endpoints on Vorwerk's login domain: safe for the token.
+    const json = await this.transport.request('GET', url, { trusted: true });
+    return read('account', () => toAccount(json));
   }
 
   /** The active Cookidoo subscription, or null if there is none. */
   async getSubscription(): Promise<Subscription | null> {
-    const p = await this.resolvePaths();
-    const data = await this.getJson<unknown>(fill(p.subscriptions, this.lang()));
-    if (!Array.isArray(data)) throw new Error('Unexpected subscription response');
-    const s = (data as (SubscriptionJSON | null)[]).find((x) => x?.active === true);
-    if (!s) return null;
-    return {
-      active: true,
-      status: str(s.status) ?? '',
-      type: str(s.type) ?? '',
-      extendedType: str(s.extendedType),
-      level: str(s.subscriptionLevel) ?? '',
-      source: str(s.subscriptionSource) ?? '',
-      startDate: str(s.startDate),
-      expires: str(s.expires),
-    };
+    const json = await this.call('GET', 'subscriptions');
+    return read('subscription', () => toSubscription(json));
   }
 
   async getShoppingList(): Promise<ShoppingList> {
-    const p = await this.resolvePaths();
-    const data = await this.getJson<PantryJSON>(fill(p.pantryHome, this.lang()));
-    const allRecipes = [...(data.recipes ?? []), ...(data.customerRecipes ?? [])];
-    return {
-      recipes: allRecipes.map((r) => ({ id: r.id, name: r.title })),
-      ingredients: allRecipes.flatMap((r) =>
-        r.recipeIngredientGroups.map((i) => toIngredient(i, r.id)),
-      ),
-      additional: (data.additionalItems ?? []).map(toAdditional),
-    };
+    const json = await this.call('GET', 'pantryHome');
+    return read('shopping list', () => toShoppingList(json));
   }
 
-  /** Meal plan for the week containing `day`. */
+  /** Meal plan for the week containing `day` (default today, in the device's time zone). */
   async getWeek(day = new Date()): Promise<WeekDay[]> {
-    const p = await this.resolvePaths();
-    const data = await this.getJson<{ myDays: CalendarDayJSON[] }>(
-      fill(p.myWeek, { ...this.lang(), day: isoDate(day) }),
-    );
-    return (data.myDays ?? []).map((d) => ({
-      day: d.dayKey ?? d.id,
-      title: d.title,
-      recipes: (d.plannedRecipes ?? []).map((r) => ({
-        id: r.recipeId,
-        name: r.title,
-        custom: r.recipeType === 'CUSTOMER',
-      })),
-    }));
+    const json = await this.call('GET', 'myWeek', { vars: { day: isoDate(day) } });
+    return read('week', () => toWeek(json));
   }
 
   /**
@@ -434,84 +226,66 @@ export class Cookidoo {
    * zone). For today it's Cookidoo's "Cook today". Recipes already planned that day stay.
    */
   async addCustomRecipesToDay(recipeIds: string[], day = new Date()): Promise<void> {
-    if (recipeIds.length === 0 || recipeIds.some((id) => typeof id !== 'string' || !id.trim())) {
+    if (!Array.isArray(recipeIds) || recipeIds.length === 0 || recipeIds.some((id) => typeof id !== 'string' || !id.trim())) {
       throw new RecipeValidationError('Pass at least one recipe id, none of them empty.');
     }
-    const p = await this.resolvePaths();
-    await this.sendJson('PUT', fill(p.myDay, this.lang()), {
-      recipeIds,
-      dayKey: isoDate(day),
-      recipeSource: 'CUSTOMER',
-    });
+    await this.call('PUT', 'myDay', { body: { recipeIds, dayKey: isoDate(day), recipeSource: 'CUSTOMER' } });
   }
 
   /** Takes a recipe from "My recipes" off a day of the week (default today). */
   async removeCustomRecipeFromDay(recipeId: string, day = new Date()): Promise<void> {
-    if (typeof recipeId !== 'string' || !recipeId.trim()) {
-      throw new RecipeValidationError('The recipe id must not be empty.');
-    }
-    const p = await this.resolvePaths();
-    const path = fill(p.myDayRecipe, { ...this.lang(), day: isoDate(day), id: recipeId });
-    await this.sendJson('DELETE', `${path}?recipeSource=CUSTOMER`);
+    requireRecipeId(recipeId);
+    await this.call('DELETE', 'myDayRecipe', { vars: { day: isoDate(day), id: recipeId }, query: '?recipeSource=CUSTOMER' });
   }
 
   // --- Writing (shopping list) ----------------------------------------------
 
   async setIngredientsOwned(changes: OwnershipChange[]): Promise<void> {
     if (changes.length === 0) return;
-    const p = await this.resolvePaths();
     const ts = nowSeconds();
-    await this.postJson(fill(p.ingredientsOwnership, this.lang()), {
-      ingredients: changes.map((c) => ({ id: c.id, isOwned: c.isOwned, ownedTimestamp: ts })),
+    await this.call('POST', 'ingredientsOwnership', {
+      body: { ingredients: changes.map((c) => ({ id: c.id, isOwned: c.isOwned, ownedTimestamp: ts })) },
     });
   }
 
   async setAdditionalOwned(changes: OwnershipChange[]): Promise<void> {
     if (changes.length === 0) return;
-    const p = await this.resolvePaths();
     const ts = nowSeconds();
-    await this.postJson(fill(p.additionalOwnership, this.lang()), {
-      additionalItems: changes.map((c) => ({ id: c.id, isOwned: c.isOwned, ownedTimestamp: ts })),
+    await this.call('POST', 'additionalOwnership', {
+      body: { additionalItems: changes.map((c) => ({ id: c.id, isOwned: c.isOwned, ownedTimestamp: ts })) },
     });
   }
 
   /** Items are created unchecked (isOwned=false). Returns them with their new ids. */
   async addAdditionalItems(names: string[]): Promise<ShoppingItem[]> {
     if (names.length === 0) return [];
-    const p = await this.resolvePaths();
-    const res = await this.postJson<{ data?: AdditionalItemJSON[] } | null>(
-      fill(p.additionalAdd, this.lang()),
-      { itemsValue: names },
-    );
-    return (res?.data ?? []).map(toAdditional);
+    const json = await this.call('POST', 'additionalAdd', { body: { itemsValue: names } });
+    return read('added items', () => toAddedItems(json));
   }
 
   async renameAdditionalItem(id: string, name: string): Promise<void> {
-    const p = await this.resolvePaths();
-    await this.postJson(fill(p.additionalEdit, this.lang()), { additionalItems: [{ id, name }] });
+    await this.call('POST', 'additionalEdit', { body: { additionalItems: [{ id, name }] } });
   }
 
   async removeAdditionalItems(ids: string[]): Promise<void> {
     if (ids.length === 0) return;
-    const p = await this.resolvePaths();
-    await this.postJson(fill(p.additionalRemove, this.lang()), { additionalItemIDs: ids });
+    await this.call('POST', 'additionalRemove', { body: { additionalItemIDs: ids } });
   }
 
   // --- My recipes (custom recipes) -------------------------------------------
   // Note: Cookidoo rate-limits this service (10 requests per minute observed).
 
   async listCustomRecipes(): Promise<CustomRecipe[]> {
-    const p = await this.resolvePaths();
-    const res = await this.getJson<{ items?: unknown }>(fill(p.customRecipes, this.lang()), CUSTOM_RECIPE_ACCEPT);
-    if (!Array.isArray(res.items)) throw new Error('Unexpected custom recipe list response');
-    return res.items.map((r) => this.toCustomRecipe(r));
+    const res = await this.call('GET', 'customRecipes', { accept: CUSTOM_RECIPE_ACCEPT });
+    const items = (res as { items?: unknown } | null)?.items;
+    if (!Array.isArray(items)) throw new UnexpectedResponseError('Unexpected custom recipe list response');
+    return items.map((r) => this.toCustomRecipe(r));
   }
 
+  /** A recipe from "My recipes". A deleted one throws NotFoundError (Cookidoo answers 410). */
   async getCustomRecipe(id: string): Promise<CustomRecipe> {
-    const p = await this.resolvePaths();
-    return this.toCustomRecipe(
-      await this.getJson(fill(p.customRecipe, { ...this.lang(), id }), CUSTOM_RECIPE_ACCEPT),
-    );
+    requireRecipeId(id);
+    return this.toCustomRecipe(await this.call('GET', 'customRecipe', { vars: { id }, accept: CUSTOM_RECIPE_ACCEPT }));
   }
 
   /**
@@ -538,12 +312,9 @@ export class Cookidoo {
       workStatus: recipe.workStatus ?? 'PRIVATE',
       requiresAnnotationsCheck: recipe.requiresAnnotationsCheck ?? false,
     });
-    const p = await this.resolvePaths();
-    const created = await this.postJson<{ recipeId?: unknown } | null>(fill(p.customRecipes, this.lang()), {
-      recipeName: recipe.name,
-    });
-    const id = created?.recipeId;
-    if (typeof id !== 'string' || !id) throw new Error('No recipe id returned when creating the recipe');
+    const created = await this.call('POST', 'customRecipes', { body: { recipeName: recipe.name } });
+    const id = (created as { recipeId?: unknown } | null)?.recipeId;
+    if (typeof id !== 'string' || !id) throw new UnexpectedResponseError('No recipe id returned when creating the recipe');
     try {
       await this.patchSections(id, splitCustomRecipePayload(payload, isNewRecipeSectionNeeded), { newRecipe: true });
       return await this.getCustomRecipe(id);
@@ -554,11 +325,13 @@ export class Cookidoo {
 
   /** Copies a Cookidoo recipe (e.g. "r166987") into "My recipes" so you can edit it. */
   async copyRecipeToCustom(recipeId: string, servingSize: number): Promise<CustomRecipe> {
-    const p = await this.resolvePaths();
-    const recipeUrl = `${this.localization.apiEndpoint}/${fill(p.recipeDetails, { ...this.lang(), id: recipeId })}`;
-    return this.toCustomRecipe(
-      await this.postJson(fill(p.customRecipes, this.lang()), { recipeUrl, servingSize }),
-    );
+    requireRecipeId(recipeId);
+    if (typeof servingSize !== 'number' || !(servingSize > 0) || !Number.isFinite(servingSize)) {
+      throw new RecipeValidationError('Recipe servings must be greater than zero.');
+    }
+    const p = await this.endpoints();
+    const recipeUrl = `${this.siteUrl()}/${fill(p.recipeDetails, { ...this.lang(), id: recipeId })}`;
+    return this.toCustomRecipe(await this.call('POST', 'customRecipes', { body: { recipeUrl, servingSize } }));
   }
 
   /**
@@ -566,6 +339,7 @@ export class Cookidoo {
    * per section that changed, reload). Leaving `image` out keeps the current photo.
    */
   async updateCustomRecipe(id: string, changes: CustomRecipeUpdate): Promise<CustomRecipe> {
+    requireRecipeId(id);
     validateImage(changes.image);
     const current = await this.getCustomRecipe(id);
     const image = changes.image ?? current.image;
@@ -610,18 +384,12 @@ export class Cookidoo {
    * One PATCH per section, in order; stops at the first one Cookidoo rejects. On a
    * `newRecipe`, the first PATCH waits for the recipe to be ready (see NEW_RECIPE_TRIES).
    */
-  private async patchSections(
-    id: string,
-    sections: Record<string, unknown>[],
-    { newRecipe = false } = {},
-  ): Promise<void> {
-    const p = await this.resolvePaths();
-    const path = fill(p.customRecipe, { ...this.lang(), id });
+  private async patchSections(id: string, sections: Record<string, unknown>[], { newRecipe = false } = {}): Promise<void> {
     if (newRecipe && sections.length) await this.sleep(NEW_RECIPE_WAIT_MS);
     for (const [i, section] of sections.entries()) {
       for (let attempt = 1; ; attempt++) {
         try {
-          await this.sendJson('PATCH', path, section);
+          await this.call('PATCH', 'customRecipe', { vars: { id }, body: section });
           break;
         } catch (e) {
           if (!newRecipe || i > 0 || attempt >= NEW_RECIPE_TRIES || !isNotReadyYet(e)) throw e;
@@ -648,24 +416,18 @@ export class Cookidoo {
     image: RecipeImage,
     options: { ownedByUser?: boolean } = {},
   ): Promise<CustomRecipe> {
-    if (typeof recipeId !== 'string' || !recipeId.trim()) {
-      throw new RecipeValidationError('The recipe id must not be empty.');
-    }
+    requireRecipeId(recipeId);
     validateRecipeImage(image);
-    const p = await this.resolvePaths();
+    const p = await this.endpoints();
     // Cookidoo signs exactly these parameters; Cloudinary must receive the same ones.
     const signed = { timestamp: nowSeconds(), source: 'uw' };
-    const res = await this.postJson<{ signature?: unknown } | null>(
-      `${fill(p.customRecipes, this.lang())}/image/signature`,
-      signed,
-    );
-    const signature = res?.signature;
-    if (typeof signature !== 'string' || !signature) throw new Error('Unexpected image signature response');
+    const res = await this.transport.request('POST', `${fill(p.customRecipes, this.lang())}/image/signature`, { body: signed });
+    const signature = (res as { signature?: unknown } | null)?.signature;
+    if (typeof signature !== 'string' || !signature) throw new UnexpectedResponseError('Unexpected image signature response');
     const path = await this.uploadToCloudinary(image, { ...signed, signature });
-    const recipePath = fill(p.customRecipe, { ...this.lang(), id: recipeId });
-    const patched = await this.sendJson<unknown>('PATCH', recipePath, {
-      image: path,
-      isImageOwnedByUser: options.ownedByUser ?? false,
+    const patched = await this.call('PATCH', 'customRecipe', {
+      vars: { id: recipeId },
+      body: { image: path, isImageOwnedByUser: options.ownedByUser ?? false },
     });
     // The PATCH answers with the full recipe; reload it only if it didn't.
     try {
@@ -677,7 +439,7 @@ export class Cookidoo {
 
   /** Sends the photo to Vorwerk's Cloudinary account (queued, without the Cookidoo token). */
   private uploadToCloudinary(image: RecipeImage, signed: Record<string, string | number>): Promise<string> {
-    return this.serial(async () => {
+    return this.transport.serial(async () => {
       const form = new FormData();
       form.append('api_key', CLOUDINARY_API_KEY);
       for (const [key, value] of Object.entries(signed)) form.append(key, String(value));
@@ -686,25 +448,25 @@ export class Cookidoo {
       // No Content-Type: fetch sets multipart/form-data with its boundary.
       const r = await this.fetch(CLOUDINARY_UPLOAD_URL, { method: 'POST', body: form });
       const text = await r.text().catch(() => '');
-      // A 401 here is about the signature, not the Cookidoo session: no refresh.
+      // A 401 here is about the signature, not the Cookidoo session: no refresh. Not a
+      // NotFoundError either: that would read as "the recipe is gone".
       if (!r.ok) throw new CookidooHttpError('POST Cloudinary image upload', r.status, text);
       const body = parseJsonOrNull(text) as { public_id?: unknown; format?: unknown } | null;
       const path =
-        typeof body?.public_id === 'string' && typeof body.format === 'string'
-          ? `${body.public_id}.${body.format}`
-          : null;
-      if (path === null || imageForPayload(path) !== path) throw new Error('Unexpected image upload response');
+        typeof body?.public_id === 'string' && typeof body.format === 'string' ? `${body.public_id}.${body.format}` : null;
+      if (path === null || imageForPayload(path) !== path) throw new UnexpectedResponseError('Unexpected image upload response');
       return path;
     });
   }
 
+  /** Deletes a recipe from "My recipes". An already deleted one throws NotFoundError (410). */
   async removeCustomRecipe(id: string): Promise<void> {
-    const p = await this.resolvePaths();
-    await this.sendJson('DELETE', fill(p.customRecipe, { ...this.lang(), id }));
+    requireRecipeId(id);
+    await this.call('DELETE', 'customRecipe', { vars: { id } });
   }
 
   private toCustomRecipe(json: unknown): CustomRecipe {
-    return parseCustomRecipe(json, this.localization.apiEndpoint, this.localization.language);
+    return read('custom recipe', () => parseCustomRecipe(json, this.siteUrl(), this.localization.language));
   }
 
   // --- Internals ------------------------------------------------------------
@@ -713,99 +475,38 @@ export class Cookidoo {
     return { language: this.localization.language };
   }
 
-  /** Per-client queue: never more than one request to the Cookidoo API at a time. */
-  private serial<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(task, task);
-    this.queue = run.catch(() => undefined);
-    return run;
+  private siteUrl(): string {
+    return this.localization.apiEndpoint.replace(/\/+$/, '');
   }
 
-  /** Discovery runs once per client, through the queue like any other request. */
-  private resolvePaths(): Promise<Record<RelKey, string>> {
-    this.paths ??= this.serial(() => this.discoverPaths());
-    return this.paths;
+  /** An authenticated request to one of the discovered endpoints. */
+  private async call(
+    method: Method,
+    endpoint: Endpoint,
+    { vars = {}, body, accept, query = '' }: { vars?: Record<string, string>; body?: unknown; accept?: string; query?: string } = {},
+  ): Promise<unknown> {
+    const p = await this.endpoints();
+    const path = fill(p[endpoint], { ...this.lang(), ...vars });
+    return this.transport.request(method, `${path}${query}`, { body, accept });
   }
 
-  private async discoverPaths(): Promise<Record<RelKey, string>> {
-    const out = {} as Record<RelKey, string>;
-    const docs = new Map<string, Record<string, unknown> | null>();
-    for (const key of Object.keys(RELS) as RelKey[]) {
-      const { service, rel, fallback } = RELS[key];
-      if (!docs.has(service)) {
-        try {
-          const r = await this.fetch(`${this.localization.apiEndpoint}/${service}/.well-known/home`, {
-            headers: { Accept: 'application/json', 'User-Agent': this.userAgent },
-          });
-          docs.set(service, r.ok ? ((await r.json()) as Record<string, unknown>) : null);
-        } catch {
-          docs.set(service, null);
-        }
-      }
-      const links = (docs.get(service)?._links ?? {}) as Record<string, unknown>;
-      // HAL allows either a single link or a list of links per rel.
-      const raw = links[rel] as HalLink | HalLink[] | undefined;
-      const href = (Array.isArray(raw) ? raw[0] : raw)?.href;
-      const normalized = typeof href === 'string' ? normalizeHref(href, fallback) : null;
-      if (normalized) {
-        out[key] = normalized;
-      } else {
-        out[key] = fallback;
-        this.usedFallbackPaths = true;
-      }
+  /**
+   * The endpoints' paths, discovered once per client through the request queue. If some
+   * service couldn't be read, the known paths are used and discovery is retried later.
+   */
+  private endpoints(): Promise<Endpoints> {
+    if (!this.discovery || this.now() >= this.discovery.retryAt) {
+      const entry = {
+        result: this.transport.serial(() => discoverEndpoints(this.fetch, this.siteUrl(), this.userAgent, this.lastDiscovery)),
+        retryAt: Number.POSITIVE_INFINITY,
+      };
+      this.discovery = entry;
+      void entry.result.then((d) => {
+        this.lastDiscovery = d;
+        if (!d.complete) entry.retryAt = this.now() + DISCOVERY_RETRY_MS;
+      });
     }
-    return out;
-  }
-
-  private sendJson<T>(
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
-    path: string,
-    body?: unknown,
-    accept = 'application/json',
-  ): Promise<T> {
-    return this.serial(async () => {
-      const url = /^https?:\/\//.test(path) ? path : `${this.localization.apiEndpoint}/${path}`;
-      let tokens = await this.session.validTokens();
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const r = await this.fetch(url, {
-          method,
-          headers: {
-            Accept: accept,
-            Authorization: `Bearer ${tokens.accessToken}`,
-            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-          },
-          body: body === undefined ? undefined : JSON.stringify(body),
-        });
-        if (r.status === 401 && attempt === 0) {
-          // A single refresh + retry. If it fails again, the user has to log in.
-          tokens = await this.session.refresh(tokens);
-          continue;
-        }
-        if (r.status === 401) throw new AuthRequiredError();
-        if (!r.ok) throw new CookidooHttpError(`${method} ${path}`, r.status, await r.text().catch(() => ''));
-        // Some endpoints (remove, PATCH) reply with an empty body.
-        const text = await r.text();
-        return (text ? JSON.parse(text) : null) as T;
-      }
-      throw new AuthRequiredError();
-    });
-  }
-
-  private getJson<T>(path: string, accept?: string): Promise<T> {
-    return this.sendJson<T>('GET', path, undefined, accept);
-  }
-
-  private postJson<T = unknown>(path: string, body: unknown): Promise<T> {
-    return this.sendJson<T>('POST', path, body);
-  }
-}
-
-const nowSeconds = () => Math.floor(Date.now() / 1000);
-
-function parseJsonOrNull(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
+    return this.discovery.result.then((d) => d.paths);
   }
 }
 

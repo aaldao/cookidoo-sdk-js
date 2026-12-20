@@ -1,24 +1,32 @@
 export { Cookidoo, normalizeHref, type CookidooOptions } from './client.ts';
+export { isExpiring, memoryTokenStore, parseRedirect, type PendingLogin, type TokenStore, type Tokens } from './auth.ts';
 export {
   AuthRequiredError,
+  AuthServerError,
+  CookidooError,
   CookidooHttpError,
-  isExpiring,
-  memoryTokenStore,
-  parseRedirect,
-  type PendingLogin,
-  type TokenStore,
-  type Tokens,
-} from './auth.ts';
+  ForbiddenError,
+  IncompleteCustomRecipeError,
+  LoginError,
+  NotFoundError,
+  RateLimitedError,
+  RecipeValidationError,
+  NetworkError,
+  RequestTimeoutError,
+  UnexpectedResponseError,
+} from './errors.ts';
 export {
   COUNTRIES,
   DEFAULT_USER_AGENT,
   localizationFor,
   OAUTH_REDIRECT_URI,
+  resolveLocalization,
   URUGUAY,
   type CountryCode,
   type CountrySite,
   type Localization,
 } from './config.ts';
+export type { Endpoint } from './endpoints.ts';
 export { base64url, webCrypto, type CryptoAdapter } from './pkce.ts';
 export {
   cleanIngredientName,
@@ -31,12 +39,13 @@ export {
   unifyIngredients,
   type Row,
   type RowGroup,
+  type ShoppingOptions,
 } from './shopping.ts';
+export { DEFAULT_TIMEOUT_MS, DEFAULT_UPLOAD_TIMEOUT_MS } from './transport.ts';
 export {
-  IncompleteCustomRecipeError,
   MAX_IMAGE_BYTES,
+  MAX_RECIPE_NAME_LENGTH,
   MAX_YIELD,
-  RecipeValidationError,
   type Annotation,
   type BrowningPower,
   type CustomRecipe,

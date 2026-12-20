@@ -12,7 +12,7 @@
  *   node examples/cli.ts upload-image <recipeId> photo.jpg   # JPEG or PNG, up to 10 MB
  *   node examples/cli.ts logout
  */
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
@@ -38,7 +38,10 @@ const fileStore: TokenStore = {
       return null;
     }
   },
-  save: (t) => writeFile(TOKENS_FILE, JSON.stringify(t), { mode: 0o600 }),
+  async save(t) {
+    await writeFile(TOKENS_FILE, JSON.stringify(t), { mode: 0o600 });
+    await chmod(TOKENS_FILE, 0o600); // `mode` only applies when the file is created
+  },
   clear: () => rm(TOKENS_FILE, { force: true }),
 };
 
@@ -52,7 +55,8 @@ process.on('uncaughtException', (e) => {
 
 const minutes = (s: number) => `${String(Math.round(s / 60))} min`;
 
-// Change URUGUAY to your own country, e.g. localizationFor('es') (see README).
+// Change URUGUAY to your own country, e.g. localizationFor('es'), or after logging in use
+// resolveLocalization({ country: account.country, language: account.locale }) (see README).
 const cookidoo = new Cookidoo({ localization: URUGUAY, tokenStore: fileStore });
 const [command, ...args] = process.argv.slice(2);
 

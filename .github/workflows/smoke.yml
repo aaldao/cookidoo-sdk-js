@@ -1,0 +1,25 @@
+name: Smoke test (live API)
+
+# Checks the real Cookidoo sites and the Vorwerk login with fake tokens (no account, no
+# secrets): endpoint discovery, every language, and the 401 → refresh → AuthRequiredError path.
+# Weekly, so a change on Vorwerk's side is noticed before users report it.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run smoke

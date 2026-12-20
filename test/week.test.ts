@@ -11,7 +11,7 @@ const later = () => Date.now() / 1000 + 9999;
 const isDiscovery = (c: Call) => c.url.endsWith('.well-known/home');
 const OCT_5 = new Date(2026, 9, 5);
 
-/** The enhanced week, as Cookidoo answered it on a real account (2026-10-05), trimmed. */
+/** The enhanced week, in the shape Cookidoo answers it (sample data). */
 const WEEK = {
   myDays: [
     {
@@ -19,8 +19,8 @@ const WEEK = {
       dayKey: '2026-10-05',
       title: '05.10.2026',
       plannedRecipes: [
-        { recipeId: '01M055HRMPF137HA6VW5WSRWH6', recipeType: 'CUSTOMER', title: 'Batido de banana y maní', totalTime: '300' },
-        { recipeId: 'r426333', recipeType: 'VORWERK', title: 'Tacos de lechuga con pollo', totalTime: '1800.0' },
+        { recipeId: '01SAMPLE0CUSTOM0RECIPE0001', recipeType: 'CUSTOMER', title: 'Receta propia de ejemplo', totalTime: '300' },
+        { recipeId: 'r100001', recipeType: 'VORWERK', title: 'Receta de Cookidoo de ejemplo', totalTime: '1800.0' },
       ],
     },
     { id: '2026-10-06', dayKey: '2026-10-06', title: '06.10.2026', plannedRecipes: [] },
@@ -48,8 +48,8 @@ test('getWeek reads the enhanced week: Cookidoo recipes and the user\'s own, wit
       day: '2026-10-05',
       title: '05.10.2026',
       recipes: [
-        { id: '01M055HRMPF137HA6VW5WSRWH6', name: 'Batido de banana y maní', custom: true },
-        { id: 'r426333', name: 'Tacos de lechuga con pollo', custom: false },
+        { id: '01SAMPLE0CUSTOM0RECIPE0001', name: 'Receta propia de ejemplo', custom: true },
+        { id: 'r100001', name: 'Receta de Cookidoo de ejemplo', custom: false },
       ],
     },
     { day: '2026-10-06', title: '06.10.2026', recipes: [] },

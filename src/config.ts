@@ -5,8 +5,25 @@
  * miaucl/cookidoo-api (cookidoo_api/const.py and localization.json).
  */
 
+import { originOf } from './url.ts';
+
 export const CIAM_BASE_URL = 'https://ciam.prod.cookidoo.vorwerk-digital.com';
 export const OIDC_DISCOVERY_URL = `${CIAM_BASE_URL}/.well-known/openid-configuration`;
+
+/**
+ * Tokens are only ever sent to HTTPS hosts in Vorwerk's CIAM domain. Every endpoint OIDC
+ * discovery lists is on the CIAM host today (checked 2026-12-20); the domain, rather than that
+ * host, leaves room for Vorwerk to move one without breaking logins in apps that update slowly.
+ */
+const TRUSTED_AUTH_DOMAIN = 'vorwerk-digital.com';
+
+/** True for an https URL on Vorwerk's CIAM domain, where OAuth requests and tokens may go. */
+export function isTrustedAuthUrl(url: string): boolean {
+  const origin = originOf(url);
+  if (!origin?.startsWith('https://')) return false;
+  const host = origin.slice('https://'.length).replace(/:\d+$/, '');
+  return host === TRUSTED_AUTH_DOMAIN || host.endsWith(`.${TRUSTED_AUTH_DOMAIN}`);
+}
 
 /** Public client of the official Android app (auth code + PKCE, no secret). */
 export const OAUTH_CLIENT_ID = 'mobile-android';
@@ -46,7 +63,7 @@ const intl = (defaultLanguage: (typeof INTERNATIONAL_LANGUAGES)[number]): Countr
 /**
  * Every country in cookidoo-api's localization.json, keyed by country code.
  * Checked on 2026-09-30: every site and site/language pair answers, and
- * endpoint discovery works on every site. A Uruguayan account reads its data
+ * endpoint discovery works on every site. An account reads its data
  * in every international language and on every European site; au, ca, mx and
  * us keep their data separately. Other countries' logins are untested.
  *
@@ -130,6 +147,44 @@ export function localizationFor(countryCode: CountryCode, language?: string): Lo
 
 /** Uruguay uses the "international" site in Spanish. */
 export const URUGUAY: Localization = localizationFor('uy');
+
+/** Where an account from a country without its own entry in COUNTRIES is served. */
+const INTERNATIONAL = intl('en');
+
+function pickLanguage(site: CountrySite, wanted: string | null | undefined): string {
+  if (!wanted) return site.defaultLanguage;
+  const lower = wanted.toLowerCase().replace(/_/g, '-');
+  const base = lower.split('-')[0];
+  return (
+    site.languages.find((l) => l.toLowerCase() === lower) ??
+    site.languages.find((l) => l.toLowerCase() === base) ??
+    // Same language, another region: "es-UY" → "es-ES" on cookidoo.es, "zh-CN" → "zh-Hans".
+    site.languages.find((l) => l.toLowerCase().split('-')[0] === base) ??
+    site.defaultLanguage
+  );
+}
+
+/**
+ * The best localization for an account or a device, for any country in the world; it never
+ * throws. The country's own Cookidoo site when COUNTRIES has it, otherwise
+ * https://cookidoo.international. The language is `language` when the site serves it, else the
+ * same language for another region ("es-UY" → "es"), else the site's default.
+ *
+ * Typical use: `resolveLocalization({ country: account.country, language: account.locale })`
+ * after `getAccount()`. Logins are global (one Vorwerk CIAM), so the same tokens work with the
+ * new localization; au, ca, mx and us keep their data on their own sites, so accounts from
+ * those countries should use theirs.
+ */
+export function resolveLocalization(input: { country?: string | null; language?: string | null }): Localization {
+  const country = (input.country ?? '').trim().toLowerCase();
+  const known = Object.hasOwn(COUNTRIES, country) ? COUNTRIES[country as CountryCode] : undefined;
+  const site = known ?? INTERNATIONAL;
+  // The login accepts any market and shows the same page (checked 2026-12-20), so a country
+  // without its own entry keeps its code, like the international ones (ar, cl…); only
+  // something that isn't a country code falls back to Uruguay, which uses the same site.
+  const countryCode = known || /^[a-z]{2}$/.test(country) ? country : 'uy';
+  return { countryCode, language: pickLanguage(site, input.language), apiEndpoint: site.apiEndpoint };
+}
 
 /**
  * Cloudflare sits in front of the login and discovery endpoints; a browser

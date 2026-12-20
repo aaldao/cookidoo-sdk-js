@@ -46,40 +46,64 @@ for (const [canon, variants] of Object.entries(SYNONYMS)) {
   for (const v of variants) CANONICAL.set(v, canon);
 }
 
-function basicKey(name: string): string {
-  return cleanIngredientName(
-    name
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toLowerCase()
-      .replace(/\s+/g, ' '),
-  ).trim();
+/** Options for the helpers that compare or display items, for lists in any language. */
+export type ShoppingOptions = {
+  /**
+   * The list's language (e.g. the localization's `language`, "es", "vi"). In Vietnamese, accents
+   * are tones that change the word ("bò" beef, "bó" bunch), so they're kept when comparing.
+   * With `formatNumbers`, quantities use its decimal separator ("0,5" in Spanish).
+   */
+  locale?: string;
+  /** Format quantities for `locale` (Intl) instead of as plain JavaScript numbers. Default false. */
+  formatNumbers?: boolean;
+};
+
+/** Languages whose diacritics tell words apart, so they aren't stripped when comparing names. */
+const TONAL = new Set(['vi']);
+
+function basicKey(name: string, locale?: string): string {
+  const keepMarks = locale !== undefined && TONAL.has(locale.toLowerCase().split(/[-_]/)[0]);
+  const folded = keepMarks ? name.normalize('NFC') : name.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return cleanIngredientName(folded.toLowerCase().replace(/\s+/g, ' ')).trim();
 }
 
-/** Key used to merge items: lowercase, no accents, no leading "de ", synonyms applied. */
-export function normalizeName(name: string): string {
-  const key = basicKey(name);
+/** Key used to merge items: lowercase, no accents (except tones), no leading "de ", synonyms applied. */
+export function normalizeName(name: string, options: ShoppingOptions = {}): string {
+  const key = basicKey(name, options.locale);
   return CANONICAL.get(key) ?? key;
 }
 
 // ---------------------------------------------------------------------------
 // Quantities
 
-export function formatNumber(n: number): string {
-  return String(Math.round(n * 100) / 100);
+/**
+ * A quantity rounded to 2 decimals. Plain ("0.5") by default; with a `locale`, in its format
+ * ("0,5" for "es"), if the JavaScript engine has Intl (Hermes may not: then plain).
+ */
+export function formatNumber(n: number, locale?: string): string {
+  const rounded = Math.round(n * 100) / 100;
+  if (locale && typeof Intl !== 'undefined' && typeof Intl.NumberFormat === 'function') {
+    try {
+      return new Intl.NumberFormat(locale, { maximumFractionDigits: 2, useGrouping: false }).format(rounded);
+    } catch {
+      // Unknown locale: fall through to the plain format.
+    }
+  }
+  return String(rounded);
 }
 
-function amountText(a: Amount, unit: string): string {
+function amountText(a: Amount, unit: string, locale?: string): string {
   if (!a) return unit;
-  const n = a.min === a.max ? formatNumber(a.min) : `${formatNumber(a.min)} - ${formatNumber(a.max)}`;
+  const n = a.min === a.max ? formatNumber(a.min, locale) : `${formatNumber(a.min, locale)} - ${formatNumber(a.max, locale)}`;
   return `${n} ${unit}`.trim();
 }
 
 /** Adds up quantities with the same unit; different units are joined with " + ". */
-export function sumAmounts(items: { amount: Amount; unit: string }[]): string {
+export function sumAmounts(items: { amount: Amount; unit: string }[], options: ShoppingOptions = {}): string {
+  const numberLocale = options.formatNumbers ? options.locale : undefined;
   const byUnit = new Map<string, { unit: string; amount: Amount }>();
   for (const i of items) {
-    const unitKey = basicKey(i.unit);
+    const unitKey = basicKey(i.unit, options.locale);
     const prev = byUnit.get(unitKey);
     if (!prev) {
       byUnit.set(unitKey, { unit: i.unit.trim(), amount: i.amount && { ...i.amount } });
@@ -91,7 +115,7 @@ export function sumAmounts(items: { amount: Amount; unit: string }[]): string {
     }
   }
   return [...byUnit.values()]
-    .map((u) => amountText(u.amount, u.unit))
+    .map((u) => amountText(u.amount, u.unit, numberLocale))
     .filter(Boolean)
     .join(' + ');
 }
@@ -112,10 +136,10 @@ export function itemRow(i: ShoppingItem): Row {
   return { key: i.id, name: i.name, detail: i.detail, isOwned: i.isOwned, ids: [i.id] };
 }
 
-export function unifyIngredients(items: ShoppingItem[]): Row[] {
+export function unifyIngredients(items: ShoppingItem[], options: ShoppingOptions = {}): Row[] {
   const groups = new Map<string, ShoppingItem[]>();
   for (const i of items) {
-    const key = normalizeName(i.name);
+    const key = normalizeName(i.name, options);
     const g = groups.get(key);
     if (g) g.push(i);
     else groups.set(key, [i]);
@@ -124,7 +148,7 @@ export function unifyIngredients(items: ShoppingItem[]): Row[] {
     [...groups].map(([key, g]) => ({
       key,
       name: g[0].name,
-      detail: sumAmounts(g),
+      detail: sumAmounts(g, options),
       isOwned: g.every((i) => i.isOwned),
       ids: g.map((i) => i.id),
     })),
